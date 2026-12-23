@@ -1,0 +1,167 @@
+module scan_code_scanner
+
+import args
+import scanner
+import io/error
+import io/filesystem
+import partial
+import stringbuffer
+import set
+import partial
+import src/default_ops
+
+effect e = {Scan[Char], stop}
+
+def filter_comments(){prog: => Unit / e}: Unit / e = {
+	var stopped = false;
+	var p: Char = do next();
+	def skip_comments(): Unit / e = loop { {outer} =>
+		if (p != '/')
+			outer.break;
+
+		do peek() match {
+		case '/' =>
+			skip[Char]();
+			with def l = loop();
+
+			if (do peek() == '\n')
+				l.break();
+
+			do next() match {
+			case '\\' and do peek() == '\n' =>
+				skip[Char](); // '\n'
+			} else ()
+
+		case '*' =>
+			skip[Char]();
+			//println(do peek[Char]());
+			loop { {l} =>
+				if (do next() == '*' && do peek() == '/') {
+					skip[Char](); // '/'
+					p = do next();
+					outer.continue;
+				}
+			}
+			//while (not(do next() == '*' && do peek() == '/')) ();
+			//println(do peek[Char]());
+		case _ =>
+			outer.break;
+		}
+
+		p = do next();
+	}
+	skip_comments();
+	try {
+		prog();
+	} with peek[Char] {
+		with resume;
+
+		if (stopped)
+			do stop();
+
+		p;
+	} with next[Char] {
+		with resume;
+
+		if (stopped)
+			do stop();
+
+		val res = p;
+		try {
+			p = do next();
+		} with stop {
+			stopped = true;
+		}
+		skip_comments();
+		res;
+	}
+}
+
+def shrink_ws(){prog: => Unit / e}: Unit / e = {
+	try {
+		prog();
+	} with peek[Char] {
+		with resume;
+
+		if (do peek().isWhitespace)
+			' '
+		else 
+			do peek();
+	} with next[Char] {
+		with resume;
+
+		if (do peek().isWhitespace) {
+			skipWhitespace();
+			' ';
+		} else {
+			do next();
+		}
+	}
+}
+
+def emit_hex(v: Int): Unit / emit[Char] = {
+	with on[OutOfBounds].panic;
+	val chars: List[Char] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'];
+	with val i = each(0, 8);
+	do emit(chars.get(v >> (7 - i) * 4 & 0x0000000f));
+}
+
+def scann_value(): String / {e, emit[Char]} = collect {
+	with loop; // loop also handles stop
+	do next() match {
+	case '0' => 
+		do emit('0');
+		if (do peek() == 'x') {
+			do emit(do next());
+			with crash("readHex error");
+			emit_hex(readHexadecimal());
+		}
+	case c =>
+		do emit(c);
+	}
+}
+
+def scann_key(): Unit / {e, emit[Char]} = {
+	succeeds {
+		try {
+		readString("#define");
+		skipWhitespace();
+		val id: String = collect { while (do peek().isWhitespace.not) do emit(do next()) };
+		val value = scann_value();
+		s"val ${id} = ${value.show}\n".each;
+		} with stop { 
+			()
+		}
+	}
+	loop { skip() };
+}
+
+def xkb_scanner(src: String): Unit / emit[Char] = {
+	with on[IOError].panic;
+	with readFileUTF8(src);
+	with peeking[Char];
+	with boundary;
+	with filter_comments;
+	with loop;
+	skipWhitespace();
+	with line;
+	with shrink_ws;
+	scann_key();
+}
+
+def main(): Unit = {
+	val argv = commandLineArgs();
+	if (argv is Cons(dst, Cons(src, Nil()))) {
+		with crash("");
+		with on[WrongFormat].panic;
+		with on[IOError].panic;
+		with filesystem;
+		with writeFileUTF8(dst);
+		each("module ");
+		dst.substring(0, dst.lastIndexOf(".effekt").getOrElse{do fail()}).each;
+		do emit('\n');
+		xkb_scanner(src);
+	} else {
+		println("Usage: scan_code_scanner <scan_codes.effekt> <input-event-codes.h>");
+	}
+}

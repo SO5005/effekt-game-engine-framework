@@ -1,0 +1,148 @@
+module src/wayland/standard
+
+import src/default_ops
+import bytearray
+
+interface wl_request {
+	def wl_int(int: Int): Unit
+	def wl_uint(int: Int): Unit
+	def wl_fixed(fixed: Double): Unit
+	def wl_str(str: String): Unit
+	def wl_arr(arr: ByteArray): Unit
+	def wl_fd(fd: Int): Unit
+}
+interface wl_event {
+	def get_wl_int(): Int
+	def get_wl_uint(): Int
+	def get_wl_fixed(): Double
+	def get_wl_str(): String
+	def get_wl_arr(): ByteArray
+	def get_wl_fd(): Int
+}
+interface wayland_object_system {
+	def allocate_server_object(id: Int): Bool
+	def prepare_listener(id: Int): Bool
+	def create_client_object(): Int
+	def event(id: Int, op: Int): Unit
+	def listener_epilogue(): Nothing
+	def wait_for_event(id: Int): Int
+	def destroy_object(id: Int): Unit
+
+}
+record wayland_interface[T](obj: T, iface: String, version: Int)
+interface wl_socket {
+	def send(msg: ByteArray, fds: ByteArray): Unit
+	def receive{prog: => Unit / {wl_event}}: Unit
+	def flush(): Unit
+	def event_buf_barrier(len: Int){prog: => Unit}: Unit
+}
+
+effect wl_standard = {
+	wayland_object_system,
+	wl_socket,
+}
+
+extern def close(fd: C::Int32): C::Int32 = c"close"
+
+def invalid_op(id: Int, op: Int) =
+	panic(s"Error: object ${id.show} received op ${op.show} which is invalid")
+
+// We assume that int fits in a 32 bit integer. (int & 0xffffffff == int)
+def int_to_4_byte_array(arr: ByteArray, off: Int, int: Int) = {
+	val int32 = int & 0xffffffff;
+
+	each(0, 4) { (n) =>
+		arr.set(off + n, (int32 >> n * 8 & 0xff.toInt).toByte);
+	}
+}
+
+def double_to_4_byte_array(arr: ByteArray, off: Int, d: Double) = {
+	arr.int_to_4_byte_array(off, round(d * 256.0));
+}
+
+def pb(b: Byte): String = {
+	with on[OutOfBounds].panic;
+	val chars: List[String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+	return chars.get(((b.toInt >> 4) & 0x0000000f)) ++ chars.get((b.toInt & 0x0000000f))
+}
+
+def byte_array_32_le(ba: ByteArray, len: Int): String = {
+	var ret = "";
+	each(0, len / 4) { (i) =>
+		ret = ret ++ ba.get(4 * i + 3).pb
+		    ++ ba.get(4 * i + 2).pb
+		    ++ ba.get(4 * i + 1).pb
+		    ++ ba.get(4 * i + 0).pb;
+
+		if (4 * i < len) 
+			ret = ret ++ " ";
+	}
+	return ret;
+}
+
+def byte_array_32_le(ba: ByteArray): String = byte_array_32_le(ba, ba.size)
+
+def wl_request(obj_id: Int, request: Int) { prog: () => Unit / wl_request }: Unit / wl_socket = {
+	var msg_len = 8; // size of the header [4 byte object id, 2 byte request opcode, 2 byte message length]
+	var fds_count = 0;
+	val (msg, fds) = try {
+		prog();
+		var msg = allocate(msg_len);
+		var fds = allocate(fds_count * 4);
+		val header = (msg_len & 0x0000ffff) << 48 
+			    | (request & 0x0000ffff) << 32
+			    | (obj_id & 0xffffffff);
+		each(0, 8) { (n) =>
+			msg.set(n, (header >> n * 8 & 0xff.toInt).toByte);
+		}
+		(msg, fds);
+	} with wl_request {
+		def wl_int(int) = {
+			val off = msg_len;
+			msg_len += 4;
+			val (msg, fds) = resume(());
+			msg.int_to_4_byte_array(off, int);
+			return (msg, fds);
+		}
+		def wl_uint(int) = {
+			val off = msg_len;
+			msg_len += 4;
+			val (msg, fds) = resume(());
+			msg.int_to_4_byte_array(off, int);
+			return (msg, fds);
+		}
+		def wl_fixed(fixed) = {
+			val off = msg_len;
+			msg_len += 4;
+			val (msg, fds) = resume(());
+			msg.double_to_4_byte_array(off, fixed);
+			return (msg, fds);
+		}
+		def wl_str(str) = {
+			val off = msg_len;
+			val str_len = str.utf8ByteLength + 1;
+			msg_len += 4 + ((str_len + 3) / 4) * 4;
+			val (msg, fds) = resume(());
+			msg.int_to_4_byte_array(off, str_len);
+			str.fromString.copy(0, msg, off + 4, str_len - 1);
+			return (msg, fds);
+		}
+		def wl_arr(arr) = {
+			val off = msg_len;
+			msg_len += 4 + ((arr.size + 3) / 4) * 4;
+			val (msg, fds) = resume(());
+			msg.int_to_4_byte_array(off, arr.size);
+			arr.copy(0, msg, off + 4, arr.size);
+			return (msg, fds);
+		}
+		def wl_fd(fd) = {
+			val off = fds_count;
+			fds_count += 1;
+			val (msg, fds) = resume(());
+			fds.int_to_4_byte_array(off * 4, fd);
+			return (msg, fds);
+		}
+	}
+	do send(msg, fds);
+}
+

@@ -1,0 +1,737 @@
+module wayland_scanner
+
+import args
+import json
+import io/error
+import io/filesystem
+import partial
+import stringbuffer
+import set
+
+val key_words: Set[String] = ["interface", "region"].fromList(box compareStringBytes)
+
+def find(json: JsonValue, key: String): JsonValue / fail = {
+	if (json is Dict(els)) {
+		els.slow::find { case (k, v) => k == key }.getOrElse{do fail()}.second;
+	} else {
+		do fail();
+	}
+}
+
+def to_upper(str: String): String = {
+	with collect(str.utf8ByteLength);
+	try str.each with emit[Char] { c =>
+		do emit(
+			if ('a' <= c && 'z' >= c)
+				toChar(c.toInt + 'A'.toInt - 'a'.toInt)
+			else
+				c
+			)
+		resume(());
+	}
+}
+
+def map[B](json: JsonValue){ f: List[(String, JsonValue)] => B }: List[B] / fail = {
+	json match {
+	case List(ls) =>
+		with val Dict(d) = ls.map else do fail();
+		f(d);
+	case Dict(d) =>
+		Cons(f(d), Nil());
+	} else 
+		do fail();
+}
+
+effect typedef(str: String): Unit
+
+// This is not that important
+def scann_description(description: List[(String, JsonValue)]) = {
+	var summary: Option[String] = None();
+	var content = "";
+	description.foreach { d =>
+		d match {
+		case ("+@summary", String(s)) => 
+			summary = Some(s);
+		case ("+content", String(s)) => 
+			content = s;
+		} else
+			do fail();
+	}
+}
+
+interface arg {
+	def param_list(str: String): Unit
+	def arg_list(str: String): Unit
+	def body(str: String): Unit
+	def add_fd(str: String): Unit
+	def func_polymorphism(str: String): Unit
+	def func_implicit(str: String): Unit
+	def func_type(str: String): Unit
+	def func_begin(str: String): Unit
+	def func_ret(str: String): Unit
+}
+
+def scann_arg(arg: List[(String, JsonValue)], is_event: Bool, interface_name: String) = {
+	var name: Option[String] = None();
+	var typ: Option[String] = None();
+	var summary: Option[String] = None();
+	var intrfce: Option[String] = None();
+	var allow_null = false;
+	var enum: Option[String] = None();
+
+	arg.foreach { a =>
+		a match {
+		case ("+@name", String(s)) => 
+			if (key_words.contains(s))
+				name = Some("_" ++ s)
+			else
+				name = Some(s)
+		case ("+@type", String(s)) => 
+			typ = Some(s);
+		case ("+@summary", String(s)) => 
+			summary = Some(s);
+		case ("+@interface", String(s)) => 
+			intrfce = Some(s);
+		case ("+@allow-null", String("true")) => 
+			allow_null = true;
+		case ("+@allow-null", String("false")) => 
+			allow_null = false;
+		case ("+@enum", String(s)) => 
+			enum = Some(s);
+		case ("description", json) =>
+			//json.map {scann_description};
+			();
+		} else
+			do fail();
+	}
+
+	val Some(n) = name else do fail();
+	val Some(t) = typ else do fail();
+
+	def standard_arg(typ: String, wl_typ: String) = {
+		do param_list(s"${n}: ${typ}");
+		do arg_list(n);
+
+		if (is_event)
+			do body(s"""
+			val ${n} = do get_${wl_typ}();""")
+		else
+			do body(s"""
+			do ${wl_typ}(${n});""")
+	}
+
+	def enum_arg(e: String, wl_typ: String) = {
+		val typ = e.split(".") match {
+		case Cons(iface, Cons(enum_suffix, Nil())) =>
+			s"${iface}_${enum_suffix}";
+		case Cons(enum_suffix, Nil()) =>
+			s"${interface_name}_${enum_suffix}";
+		} else
+			do fail();
+
+		do param_list(s"${n}: ${typ}");
+		do arg_list(n);
+
+		if (is_event)
+			do body(s"""
+			val ${n} = do get_${wl_typ}().${typ};""")
+		else
+			do body(s"""
+			do ${wl_typ}(${n}.to_int);""")
+	}
+
+	t match {
+	case "int" and enum is Some(e) =>
+		enum_arg(e, "wl_int");
+
+	case "uint" and enum is Some(e) =>
+		enum_arg(e, "wl_uint");
+
+	case "int" =>
+		standard_arg("Int", "wl_int");
+
+	case "uint" =>
+		standard_arg("Int", "wl_uint");
+
+	case "fixed" =>
+		standard_arg("Double", "wl_fixed");
+
+	case "string" =>
+		standard_arg("String", "wl_str");
+
+	case "array" =>
+		standard_arg("ByteArray", "wl_arr");
+
+	case "fd" =>
+		standard_arg("Int", "wl_fd");
+		do add_fd(s"""
+			close(${n}.C::Int32);""");
+
+	case "new_id" and intrfce is Some(i) and is_event =>
+		do param_list(s"${n}: ${i}");
+		do body(s"""
+				val ${n} = ${i}(do get_wl_uint());
+				val ___is_handler = do allocate_server_object(${n}.id);
+
+				if (___is_handler)
+					${n}.default_handler;
+			""");
+		do arg_list(n);
+
+	case "new_id" and intrfce is Some(i) and is_event.not =>
+		do func_type(i);
+		do func_begin(s"""
+	val ${n} = ${i}(do create_client_object());
+	${n}.default_handler;
+	""");
+		do body(s"""
+		do wl_uint(${n}.id);""");
+		do func_ret(s"""
+	return ${n};""");
+
+	case "new_id" and intrfce is None() and is_event.not =>
+		do func_polymorphism("[T]");
+		do func_type("T");
+		do func_begin(s"""
+	val ${n}: T = iface.obj.get_new_through_polymorphism(do create_client_object());
+	${n}.default_handler;
+	""");
+		do func_implicit("{?get_new_through_polymorphism: (T, Int) => T}{?default_handler: T => Unit / {wayland_object_system, wl_standard}}{?id: T => Int}");
+		do body(s"""
+		do wl_str(iface.iface);
+		do wl_uint(min(iface.version, version));
+		do wl_uint(${n}.id);""");
+		do param_list("iface: wayland_interface[T], version: Int");
+		do func_ret(s"""
+	return ${n};""");
+
+	case "object" and intrfce is Some(i) =>
+		do param_list(s"${n}: ${i}");
+		do arg_list(n);
+
+		if (is_event)
+			do body(s"""
+			val ${n} = do get_wl_uint().${i};""")
+		else
+			do body(s"""
+			do wl_uint(${n}.id);""")
+
+	case "object" and intrfce is None() =>
+		standard_arg("Int", "wl_uint");
+	} else
+		do fail();
+}
+
+def scann_request(request: List[(String, JsonValue)], idx: Int, interface_name: String) = {
+	var name: Option[String] = None();
+	var is_destructor = false
+	var since = 1;
+	var deprected_since: Option[Int] = None();
+	var args: List[List[(String, JsonValue)]] = Nil();
+	var have_new_id = false;
+	var new_id_iface: Option[String] = None();
+
+	request.foreach { r =>
+		r match {
+		case ("+@name", String(s)) => 
+			if (key_words.contains(s))
+				name = Some("_" ++ s)
+			else
+				name = Some(s)
+		case ("+@type", String("destructor")) => 
+			is_destructor = true;
+		case ("+@since", String(s)) => 
+			since = s.toInt;
+		case ("+@deprecated-since", String(s)) => 
+			deprected_since = Some(s.toInt);
+		case ("description", json) =>
+			//json.map {scann_description};
+			();
+		case ("arg", json) =>
+			args = args ++ json.map {a => a};
+		} else
+			do fail();
+	}
+
+	val Some(n) = name else do fail();
+	if (since <= 0) do fail();
+	if (deprected_since is Some(d) and not(d > since)) do fail();
+
+	var param_list = s"o: ${interface_name}";
+	var body = "";
+	var func_type = "Unit";
+	var func_begin = "";
+	var func_ret = "";
+	var func_polymorphism = "";
+	var func_implicit = "";
+
+	try {
+		with val a = args.foreach;
+		a.scann_arg(false, interface_name);
+	} with arg {
+		def param_list(str) = {
+			param_list = param_list ++ ", " ++ str;
+			resume(());
+		}
+		def arg_list(str) = {
+			resume(());
+		}
+		def body(str) = {
+			body = body ++ str;
+			resume(());
+		}
+		def add_fd(str) = resume(())
+		def func_polymorphism(str) = {
+			func_polymorphism = str;
+			resume(());
+		}
+		def func_implicit(str) = {
+			func_implicit = str;
+			resume(());
+		}
+		def func_type(str) = {
+			func_type = str;
+			resume(());
+		}
+		def func_begin(str) = {
+			func_begin = str;
+			resume(());
+		}
+		def func_ret(str) = {
+			func_ret = str;
+			resume(());
+		}
+	}
+
+	return s"""
+def ${n}${func_polymorphism}(${param_list})${func_implicit}: ${func_type} / wl_standard = {${func_begin}
+	wl_request(o.id, ${idx.show}) {${body}
+	}${if (is_destructor) """
+	do destroy_object(o.id);""" else "" }${func_ret}
+}
+	"""
+}
+
+effect event_case(str: String): Unit
+effect event_interface(str: String): Unit
+effect event_default(str: String): Unit
+
+effect event = {
+	event_case,
+	event_interface,
+	event_default
+}
+
+def scann_event(event: List[(String, JsonValue)], idx: Int, interface_name: String): Unit / {event, fail} = {
+	var name: Option[String] = None();
+	var is_destructor = false
+	var since = 1;
+	var deprected_since: Option[Int] = None();
+	var args: List[List[(String, JsonValue)]] = Nil();
+	var have_new_id = false;
+	var new_id_iface: Option[String] = None();
+
+	event.foreach { e =>
+		e match {
+		case ("+@name", String(s)) => 
+			if (key_words.contains(s))
+				name = Some("_" ++ s)
+			else
+				name = Some(s)
+		case ("+@type", String("destructor")) => 
+			is_destructor = true;
+		case ("+@since", String(s)) => 
+			since = s.toInt;
+		case ("+@deprecated-since", String(s)) => 
+			deprected_since = Some(s.toInt);
+		case ("description", json) =>
+			//json.map {scann_description};
+			();
+		case ("arg", json) =>
+			args = args ++ json.map {a => a};
+		} else
+			do fail();
+	}
+
+	val Some(n) = name else do fail();
+	if (since <= 0) do fail();
+	if (deprected_since is Some(d) and not(d > since)) do fail();
+
+	var param_list = s"o: ${interface_name}";
+	var arg_list = "o";
+	var body = "";
+	var fd_count = 0;
+	var close_fds_per_default = "";
+
+	try {
+		with val a = args.foreach;
+		a.scann_arg(true, interface_name);
+	} with arg {
+		def param_list(str) = {
+			param_list = param_list ++ ", " ++ str;
+			resume(());
+		}
+		def arg_list(str) = {
+			arg_list = arg_list ++ ", " ++ str;
+			resume(());
+		}
+		def body(str) = {
+			body = body ++ str;
+			resume(());
+		}
+		def add_fd(str) = {
+			fd_count += 1;
+			close_fds_per_default = close_fds_per_default ++ str;
+			resume(())
+		}
+		def func_polymorphism(str) = {
+			resume(());
+		}
+		def func_implicit(str) = {
+			resume(());
+		}
+		def func_type(str) = {
+			resume(());
+		}
+		def func_begin(str) = {
+			resume(());
+		}
+		def func_ret(str) = {
+			resume(());
+		}
+	}
+
+	do event_case(s"""
+			case ${idx.show} =>${body}
+				do ${n}(${arg_list});
+""" ++ if (is_destructor) 
+"""				do destroy_object(o.id);
+""" else "");
+
+	do event_interface(s"""
+	def ${n}(${param_list}): Unit""");
+
+	do event_default(s"""
+		def ${n}(${param_list}) = {${close_fds_per_default}
+			resume(());
+		}""");
+}
+
+interface entry {
+	def entry_type(str: String): Unit
+	def entry_interface(str: String): Unit
+	def entry_unpack(str: String): Unit
+	def entry_pack(str: String): Unit
+	def entry_to_int(str: String): Unit
+	def entry_from_int(str: String): Unit
+}
+
+def scann_entry(entry: List[(String, JsonValue)], is_bitfield: Bool, enum_name: String): Unit / { entry, fail } = {
+	var name: Option[String] = None();
+	var value: Option[Int] = None();
+	var summary: Option[String] = None();
+	var since = 1;
+	var deprected_since: Option[Int] = None();
+
+	entry.foreach { e =>
+		e match {
+		case ("+@name", String(s)) => 
+			if (key_words.contains(s))
+				name = Some("_" ++ s)
+			else
+				name = Some(s)
+		case ("+@value", String(s)) => 
+			if (s.startsWith("0x") || s.startsWith("0X"))
+				value = Some(s.substring(2).toInt(16))
+			else if (s.startsWith("0"))
+				value = Some(s.toInt(8))
+			else
+				value = Some(s.toInt);
+
+		case ("+@summary", String(s)) => 
+			summary = Some(s);
+		case ("+@since", String(s)) => 
+			since = s.toInt;
+		case ("+@deprecated-since", String(s)) => 
+			deprected_since = Some(s.toInt);
+		case ("description", json) =>
+			//json.map {scann_description};
+			();
+		} else
+			do fail();
+	}
+
+	val Some(n) = name else do fail();
+	val Some(v) = value else do fail();
+	if (since <= 0) do fail();
+	if (deprected_since is Some(d) and not(d > since)) do fail();
+	val N = n.to_upper;
+
+	if (is_bitfield) {
+		do entry_type(s"""
+def ${enum_name.to_upper}_${N}(): ${enum_name} = ${enum_name}(${v.show})""");
+		do entry_interface(s"""
+	def ${enum_name}_${n}(): Unit""");
+		do entry_unpack(s"""
+	if ((bitfield.num & ${v.show}) > 0) do ${enum_name}_${n}();""");
+		do entry_pack(s"""
+	def ${enum_name}_${n}() = ${v.show} | resume(())""");
+	} else {
+		do entry_type(s"""
+	${enum_name.to_upper}_${N}();""");
+		do entry_interface(s"""
+	def ${enum_name}_${n}(): Nothing""");
+		do entry_unpack(s"""
+	case ${enum_name.to_upper}_${N}() => do ${enum_name}_${n}();""");
+		do entry_pack(s"""
+		def ${enum_name}_${n}() = Some(${enum_name.to_upper}_${N}())""");
+		do entry_to_int(s"""
+	case ${enum_name.to_upper}_${N}() => ${v.show}""");
+		do entry_from_int(s"""
+	case ${v.show} => ${enum_name.to_upper}_${N}()""");
+	}
+}
+
+def enum_normal(entrys: List[List[(String, JsonValue)]], name: String): String / {fail, typedef} = {
+	var entry_type = "";
+	var entry_interface = "";
+	var entry_unpack = "";
+	var entry_pack = "";
+	var entry_to_int = "";
+	var entry_from_int = "";
+	try {
+		with val e = entrys.foreach;
+		e.scann_entry(false, name);
+	} with entry {
+		def entry_type(str) = {
+			entry_type = entry_type ++ str;
+			resume(());
+		}
+		def entry_interface(str) = {
+			entry_interface = entry_interface ++ str;
+			resume(());
+		}
+		def entry_unpack(str) = {
+			entry_unpack = entry_unpack ++ str;
+			resume(());
+		}
+		def entry_pack(str) = {
+			entry_pack = entry_pack ++ str;
+			resume(());
+		}
+		def entry_to_int(str) = {
+			entry_to_int = entry_to_int ++ str;
+			resume(());
+		}
+		def entry_from_int(str) = {
+			entry_from_int = entry_from_int ++ str;
+			resume(());
+		}
+	}
+	do typedef(s"""type ${name} {${entry_type}
+}""");
+	return s"""
+interface ${name}_interface {${entry_interface}
+}
+
+def unpack(enum: ${name}): Nothing / ${name}_interface = enum match{${entry_unpack}
+}
+
+def pack{prog: => Unit / ${name}_interface}: ${name} = {
+	val enum: Option[${name}] = try {prog();None();} with ${name}_interface {${entry_pack}
+	}
+	val Some(e) = enum else panic("Error: prog() returned when trying to pack enum ${name}");
+	return e;
+}
+
+def to_int(enum: ${name}): Int = enum match {${entry_to_int}
+}
+                                                             
+def ${name}(num: Int): ${name} = num match {${entry_from_int}
+} else panic(s"Error: invalid number for enum ${name}")"""
+}
+
+def enum_bitfield(entrys: List[List[(String, JsonValue)]], name: String): String / {fail, typedef} = {
+	var entry_type = "";
+	var entry_interface = "";
+	var entry_unpack = "";
+	var entry_pack = "";
+	try {
+		with val e = entrys.foreach;
+		e.scann_entry(true, name);
+	} with entry {
+		def entry_type(str) = {
+			entry_type = entry_type ++ str;
+			resume(());
+		}
+		def entry_interface(str) = {
+			entry_interface = entry_interface ++ str;
+			resume(());
+		}
+		def entry_unpack(str) = {
+			entry_unpack = entry_unpack ++ str;
+			resume(());
+		}
+		def entry_pack(str) = {
+			entry_pack = entry_pack ++ str;
+			resume(());
+		}
+		def entry_to_int(str) = {
+			resume(());
+		}
+		def entry_from_int(str) = {
+			resume(());
+		}
+	}
+	do typedef(s"record ${name}(num: Int)");
+	return s"""
+${entry_type}
+
+interface ${name}_interface {${entry_interface}
+}
+
+def unpack(bitfield: ${name}): Unit / ${name}_interface = {${entry_unpack}
+}
+
+def pack{prog: => Unit / ${name}_interface}: ${name} = ${name}(try { prog(); 0; } with ${name}_interface {${entry_pack}
+})
+
+def to_int(bitfield: ${name}): Int = bitfield.num"""
+}
+
+def scann_enum(enum: List[(String, JsonValue)], interface_name: String): String / {fail, typedef} = {
+	var name: Option[String] = None();
+	var since = 1;
+	var bitfield = false;
+	var entrys: List[List[(String, JsonValue)]] = Nil();
+
+	enum.foreach { e =>
+		e match {
+		case ("+@name", String(s)) => 
+			if (key_words.contains(s))
+				name = Some("_" ++ s)
+			else
+				name = Some(s)
+		case ("+@since", String(s)) => 
+			since = s.toInt;
+		case ("+@bitfield", String("true")) => 
+			bitfield = true;
+		case ("+@bitfield", String("false")) => 
+			bitfield = false;
+		case ("description", json) =>
+			//json.map {scann_description};
+			();
+		case ("entry", json) =>
+			entrys = entrys ++ json.map {e => e};
+		} else
+			do fail();
+	}
+
+	val Some(n) = name else do fail();
+	if (since <= 0) do fail();
+
+	if (bitfield)
+		entrys.enum_bitfield(s"${interface_name}_${n}")
+	else
+		entrys.enum_normal(s"${interface_name}_${n}")
+}
+
+def scann_interface(intrfce: List[(String, JsonValue)]): String / {fail, typedef} = {
+	var name: Option[String] = None();
+	var version: Option[Int] = None();
+	var requests: List[List[(String, JsonValue)]] = Nil();
+	var events: List[List[(String, JsonValue)]] = Nil();
+	var enums: List[List[(String, JsonValue)]] = Nil();
+
+	intrfce.foreach { i =>
+		i match {
+		case ("+@name", String(s)) => 
+			if (key_words.contains(s))
+				name = Some("_" ++ s)
+			else
+				name = Some(s)
+		case ("+@version", String(s)) => 
+			version = Some(s.toInt);
+		case ("+@frozen", String("true")) => 
+			();
+		case ("description", json) =>
+			//json.map {scann_description};
+			();
+		case ("request", json) =>
+			requests = requests ++ json.map { r=>r };
+		case ("event", json) =>
+			events = events ++ json.map { e=>e };
+		case ("enum", json) =>
+			enums = enums ++ json.map { e=>e };
+		} else
+			do fail();
+	}
+
+	val Some(n) = name else do fail();
+	val Some(v) = version else do fail();
+	do typedef(s"record ${n}(obj_id: Int)");
+	do typedef(s"val ${n}_interface = wayland_interface(${n}(0), \"${n}\", ${v.show})");
+	do typedef(s"def get_new_through_polymorphism(o: ${n}, id: Int): ${n} = ${n}(id)");
+	do typedef(s"def id(o: ${n}): Int = o.obj_id");
+
+	return try {
+		try {
+			try {
+				events.foreachIndex { (idx, e) => scann_event(e, idx, n) }
+s"interface ${n}_listener {";
+			} with event_interface { str => resume(()) ++ str; } ++ s"""
+}
+
+def listen(o: ${n}): Unit / {${n}_listener, wayland_object_system, wl_standard} = {
+	if (do prepare_listener(o.id)) {
+		val op = do wait_for_event(o.id) 
+		do receive() {
+		op match {""";
+		} with event_case { str => resume(()) ++ str; } ++ s"""
+			case op =>
+				invalid_op(o.id, op);
+		}}
+		do listener_epilogue();
+	}
+}
+
+def default_handler(o: ${n}): Unit / {wayland_object_system, wl_standard} = {
+	try o.listen with ${n}_listener {""";
+	} with event_default { str => resume(()) ++ str; } ++ """
+	}
+}""" ++ requests.mapWithIndex { (idx, r) => r.scann_request(idx, n) }.join("")
+	++ enums.map { e => e.scann_enum(n) }.join("");
+}
+
+def wayland_scanner(roots: List[JsonValue]): String / fail = {
+	try {
+		with val root = roots.flatMap;
+		with val iface = root.find("protocol").find("interface").map
+		iface.scann_interface
+	} with typedef { str =>
+		Cons(str, resume(()))
+	}.join("\n")
+}
+
+def main(): Unit = {
+	val argv = commandLineArgs();
+	if (argv is Cons(dst, srcs)) {
+		with crash("");
+		with on[WrongFormat].panic;
+		with on[IOError].panic;
+		with filesystem;
+		val roots = srcs.map { src =>
+			with readFileUTF8(src);
+			with returning::peeking;
+			val (_, root) = build { decodeJson() }
+			root;
+		}
+		dst.writeFile(
+s"""module ${dst.substring(0, dst.lastIndexOf(".effekt").getOrElse{do fail()})}
+import src/wayland/standard
+import src/default_ops
+${roots.wayland_scanner}""")
+	} else {
+		println("Usage: wayland_scanner <wayland-protocol.effekt> [<wayland-protocol.json>]");
+	}
+}

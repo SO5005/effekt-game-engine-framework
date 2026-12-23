@@ -1,0 +1,92 @@
+module xkb_common_keysyms_scanner
+
+import args
+import scanner
+import io/error
+import io/filesystem
+import partial
+import stringbuffer
+import set
+import partial
+
+def filter_comments(){prog: => Unit / Scan[Char]}: Unit / {Scan[Char], stop} = {
+	var p = do next();
+	def skip_comments() = exhaustively {
+		if (p != '/')
+			do fail();
+
+		do peek() match {
+		case '/' =>
+			with def l = loop();
+			do next() match {
+			case '\\' =>
+				if (do peek() == '\n') {
+					do next();
+					();
+				}
+			case '\n' =>
+				l.break();
+			} else ()
+
+		case '*' =>
+			with def l = loop();
+			if (do next() == '*' && do peek() == '/') {
+				do next();
+				l.break();
+			}
+		} else
+			do fail();
+
+		p = do next();
+	}
+	skip_comments();
+	try {
+		prog();
+	} with peek[Char] {
+		resume{() => p};
+	} with next[Char] {
+		val res = p;
+		p = do next();
+		skip_comments();
+		resume{() => res};
+	}
+}
+
+def scann_key(): Unit / {Scan[Char], stop, emit[Char]} = {
+	with onFail { line { loop { skip() } } };
+	readString("#define ");
+	val id: String = collect { while (do peek().isWhitespace.not) do emit(do next()) };
+	skipWhitespace();
+	readString("0x");
+	val value = readHexadecimal();
+	s"val ${id} = ${value.show}\n".each;
+	line { loop { skip() } };
+}
+
+def xkb_scanner(src: String): Unit / emit[Char] = {
+	with on[IOError].panic;
+	with boundary;
+	with readFileUTF8(src);
+	with peeking[Char];
+	with filter_comments;
+	with loop;
+	skipWhitespace();
+	scann_key();
+}
+
+def main(): Unit = {
+	val argv = commandLineArgs();
+	if (argv is Cons(dst, Cons(src, Nil()))) {
+		with crash("");
+		with on[WrongFormat].panic;
+		with on[IOError].panic;
+		with filesystem;
+		with writeFileUTF8(dst);
+		each("module ");
+		dst.substring(0, dst.lastIndexOf(".effekt").getOrElse{do fail()}).each;
+		do emit('\n');
+		xkb_scanner(src);
+	} else {
+		println("Usage: xkb_common_keysyms_scanner <keysyms.effekt> <xkbcommon_keysyms.h>");
+	}
+}

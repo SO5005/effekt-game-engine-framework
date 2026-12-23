@@ -1,5 +1,261 @@
 module main // must be named same as the file!
 
-import src/lib
+import src/wayland/wayland
+import src/wayland/standard
+import generated/wayland_protocols
+import generated/keysyms
+import io/env
+import io/error
+import io/filesystem
+import src/default_ops
+import generated/scan_codes
 
-def main(): Unit = println(helloWorld())
+def toByte(i: C::UInt8): Byte = i.C::toInt.toByte
+def toByte(i: C::Int8): Byte = i.C::toInt.toByte
+def toInt(i: C::UInt8): Int = i.C::toInt
+def toInt(i: C::UInt16): Int = i.C::toInt
+def toInt(i: C::UInt32): Int = i.C::toInt
+def toInt(i: C::UInt64): Int = i.C::toInt
+def toInt(i: C::Int8): Int = i.C::toInt
+def toInt(i: C::Int16): Int = i.C::toInt
+def toInt(i: C::Int32): Int = i.C::toInt
+def toInt(i: C::Int64): Int = i.C::toInt
+extern def toInt(ptr: C::Ptr): Int = llvm"""
+%int = ptrtoint ptr ${ptr} to i64
+ret i64 %int
+"""
+extern def shm_open(name: C::String, oflags: C::Int32, mode: C::UInt32): C::Int32 = c"shm_open"
+extern def shm_unlink(name: C::String): C::Int32 = c"shm_unlink"
+extern def mmap(addr: C::Ptr, length: C::Int64, prot: C::Int32, flags: C::Int32, fd: C::Int32, offset: C::Int64): C::Ptr = c"mmap"
+extern def munmap(addr: C::Ptr, length: C::Int64): C::Int32 = c"munmap"
+extern def ftruncate(fd: C::Int32, length: C::Int64): C::Int32 = c"ftruncate"
+extern def store(arr: C::Ptr, i: C::Int64, v: C::Int8): C::Void = llvm"""
+%arrayidx = getelementptr inbounds i8, ptr ${arr}, i64 ${i}
+store i8 ${v}, ptr %arrayidx, align 1
+ret void
+"""
+extern def store(arr: C::Ptr, i: C::Int64, v: C::Int32): C::Void = llvm"""
+%arrayidx = getelementptr inbounds [4 x i8], ptr ${arr}, i64 ${i}
+store i32 ${v}, ptr %arrayidx, align 4
+ret void
+"""
+
+extern def _load(arr: C::Ptr, i: C::Int64): C::UInt8 = llvm"""
+%arrayidx = getelementptr inbounds i8, ptr ${arr}, i64 ${i}
+%ret = load i8, ptr %arrayidx, align 1
+ret i8 %ret
+"""
+
+extern def _load16(arr: C::Ptr, i: C::Int64): C::UInt16 = llvm"""
+%arrayidx = getelementptr inbounds i8, ptr ${arr}, i64 ${i}
+%ret = load i16, ptr %arrayidx, align 2
+ret i16 %ret
+"""
+
+extern def _load32(arr: C::Ptr, i: C::Int64): C::UInt32 = llvm"""
+%arrayidx = getelementptr inbounds i8, ptr ${arr}, i64 ${i}
+%ret = load i32, ptr %arrayidx, align 4
+ret i32 %ret
+"""
+
+extern def _load64(arr: C::Ptr, i: C::Int64): C::UInt64 = llvm"""
+%arrayidx = getelementptr inbounds i8, ptr ${arr}, i64 ${i}
+%ret = load i64, ptr %arrayidx, align 8
+ret i64 %ret
+"""
+
+extern def _loads(arr: C::Ptr, i: C::Int64): C::Int8 = llvm"""
+%arrayidx = getelementptr inbounds i8, ptr ${arr}, i64 ${i}
+%ret = load i8, ptr %arrayidx, align 1
+ret i8 %ret
+"""
+
+def load(arr: C::Ptr, i: Int): Byte = _load(arr, i.C::Int64).toByte
+def load8(arr: C::Ptr, i: Int): Int = _load(arr, i.C::Int64).toInt
+def load16(arr: C::Ptr, i: Int): Int = _load16(arr, i.C::Int64).toInt
+def load32(arr: C::Ptr, i: Int): Int = _load32(arr, i.C::Int64).toInt
+def load64(arr: C::Ptr, i: Int): Int = _load64(arr, i.C::Int64).toInt
+def load8s(arr: C::Ptr, i: Int): Int = _loads(arr, i.C::Int64).toInt
+
+def map_file(fd: Int, size: Int): C::Ptr =
+	mmap(C::Null(), C::Int64(size), /* PROT_READ | PROT_WRITE */ C::Int32(1 | 2),
+		/* MAP_SHARED */ C::Int32(1), C::Int32(fd), C::Int64(0))
+
+def map_file_private_ro(fd: Int, size: Int): C::Ptr =
+	mmap(C::Null(), C::Int64(size), /* PROT_READ */ C::Int32(1),
+		/* MAP_PRIVATE */ C::Int32(2), C::Int32(fd), C::Int64(0))
+
+def alloc_shm_file(size: Int): C::Int32 = {
+	val name = C::String("/wl_shm");
+	val fd = shm_open(name,
+		/* O_RDWR | O_CREAT | O_EXCL */ C::Int32((1 << 1) | (1 << 6) | (1 << 7)),
+		/* 0600 */ C::UInt32(6 << 6));
+
+	if (fd.toInt < 0)
+		panic("Error: couldn't open shm file.");
+
+	shm_unlink(name);
+	ftruncate(fd, C::Int64(size));
+	return fd;
+}
+
+record client_state(
+	shm: Ref[wl_shm],
+	compositor: Ref[wl_compositor],
+	xdg_wm_base: Ref[xdg_wm_base],
+	should_close: Ref[Bool],
+)
+
+def client_state_empty() = client_state(0.wl_shm.ref, 0.wl_compositor.ref, 0.xdg_wm_base.ref,
+	ref(false))
+
+def handle(keyboard: wl_keyboard, ?cs: client_state) = {
+	try keyboard.listen with wl_keyboard_listener {
+		def repeat_info(o: wl_keyboard, rate: Int, delay: Int) = {
+			resume(());
+		}
+		def modifiers(o: wl_keyboard, serial: Int, mods_depressed: Int,
+			mods_latched: Int, mods_locked: Int, group: Int) = {
+			resume(());
+		}
+		def key(o: wl_keyboard, serial: Int, time: Int, key: Int,
+			state: wl_keyboard_key_state) = {
+			if (key == KEY_ESC)
+				cs.should_close.set(true);
+			resume(());
+		}
+		def leave(o: wl_keyboard, serial: Int, surface: wl_surface) = {
+			resume(());
+		}
+		def enter(o: wl_keyboard, serial: Int, surface: wl_surface,
+			keys: ByteArray) = {
+			resume(());
+		}
+		def keymap(o: wl_keyboard, format: wl_keyboard_keymap_format,
+			fd: Int, size: Int) = {
+			close(fd.C::Int32);
+			resume(());
+		}
+	}
+}
+
+def handle(seat: wl_seat, ?cs: client_state) = {
+	try seat.listen with wl_seat_listener {
+		def name(o: wl_seat, name: String) = {
+			resume(());
+		}
+		def capabilities(o: wl_seat, capabilities: wl_seat_capability) = {
+			try capabilities.unpack with wl_seat_capability_interface {
+				def wl_seat_capability_pointer() = {
+					val pointer = seat.get_pointer;
+
+					resume(());
+				}
+				def wl_seat_capability_keyboard() = {
+					val keyboard = seat.get_keyboard;
+					keyboard.handle;
+					resume(());
+				}
+				def wl_seat_capability_touch() = {
+					resume(());
+				}
+			}
+			resume(());
+		}
+	}
+}
+
+def handle(reg: wl_registry, ?cs: client_state): Unit / wl_standard = {
+	try reg.listen with wl_registry_listener {
+		def global(o: wl_registry, name: Int, iface: String, version: Int) = {
+			// println(iface ++ " v" ++ version.show ++ ": " ++ name.show);
+			
+			iface match {
+			case "wl_shm" =>
+				cs.shm.set(o.bind(name, wl_shm_interface, version));
+			case "wl_compositor" =>
+				cs.compositor.set(o.bind(name, wl_compositor_interface, version));
+			case "xdg_wm_base" =>
+				cs.xdg_wm_base.set(o.bind(name, xdg_wm_base_interface, version));
+
+				try cs.xdg_wm_base.get.listen with xdg_wm_base_listener {
+					def ping(o: xdg_wm_base, serial: Int) = o.pong(serial).resume
+				}
+			case "wl_seat" =>
+				val seat = o.bind(name, wl_seat_interface, version);
+				seat.handle;
+			} else ();
+
+			resume(());
+
+		}
+		def global_remove(o: wl_registry, name: Int) = {
+			resume(());
+		}
+	}
+}
+
+def main(): Unit =  {
+	val width = 640;
+	val height = 480;
+	val cs = client_state_empty();
+
+	with val display = wl_display_connect();
+	val registry = display.get_registry;
+	registry.handle;
+
+	roundtrip();
+
+	val shm = cs.shm.get;
+	val compositor = cs.compositor.get;
+	val wm_base = cs.xdg_wm_base.get;
+
+	if (shm.id == 0
+	|| compositor.id == 0
+	|| wm_base.id == 0)
+		panic("Error: wayland server doesn't support all required protocols.");
+	
+	val surface = compositor.create_surface;
+	val xdg_surface = wm_base.get_xdg_surface(surface);
+	val toplevel = xdg_surface.get_toplevel;
+	toplevel.set_title("Window title (in effekt)");
+	surface.commit;
+
+	try xdg_surface.listen with xdg_surface_listener {
+		def configure(o: xdg_surface, serial: Int) = {
+			o.ack_configure(serial);
+			val stride = width * 4;
+			val size = stride * height;
+			val fd = alloc_shm_file(size);
+			val data = mmap(C::Null(), C::Int64(size), /* PROT_READ | PROT_WRITE */ C::Int32(1 | 2), /* MAP_SHARED */ C::Int32(1), fd, C::Int64(0));
+			val pool = shm.create_pool(fd.toInt, size);
+			val buffer = pool.create_buffer(0, width, height, stride, WL_SHM_FORMAT_XRGB8888());
+			
+			try buffer.listen with wl_buffer_listener {
+				def release(b: wl_buffer) = {
+					destroy(b);
+					resume(());
+				}
+			}
+			pool.destroy();
+			close(fd);
+			each(0, height) { y =>
+				each(0, width) { x =>
+					if ((x + y / 8 * 8).mod(16) < 8)
+						data.store(C::Int64(y * width + x), C::Int32(0xFF666666))
+					else
+						data.store(C::Int64(y * width + x), C::Int32(0xFFEEEEEE))
+					();
+				}
+			}
+
+			munmap(data, C::Int64(size));
+			surface.attach(buffer, 0, 0);
+			surface.commit;
+			resume(());
+		}
+	}
+	while (not(cs.should_close.get)) {
+		roundtrip();
+	} 
+}

@@ -1,0 +1,6 @@
+module src/default_ops
+
+def infixAmp(x: Int, y: Int): Int = bitwiseAnd(x, y)
+def infixGtGt(x: Int, y: Int): Int = bitwiseShr(x, y)
+def infixBar(x: Int, y: Int): Int = bitwiseOr(x, y)
+def infixLtLt(x: Int, y: Int): Int = bitwiseShl(x, y)

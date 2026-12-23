@@ -1,0 +1,379 @@
+module src/wayland/wayland
+
+import src/default_ops
+import io/env
+import bytearray
+import src/wayland/ring_buffer
+import generated/wayland_protocols
+import src/wayland/standard
+import resizable_array
+
+extern llvm """
+declare external ccc i64 @open_local_socket(i64, ptr)
+declare external ccc i64 @receive(i64, ptr, i64, ptr, i64, ptr, i64, ptr, i64)
+declare external ccc i64 @request_flush(i64, i64, ptr, i64, ptr)
+"""
+
+def roundtrip(): Unit / wl_standard = {
+	val done = ref(false);
+	try wl_display(1).sync.listen with wl_callback_listener {
+		def done(o: wl_callback, callback_data: Int) = {
+			done := true;
+			resume(());
+		}
+	}
+	;
+	with do receive();
+	while (not(done.get)) {
+		val obj_id = do get_wl_uint();
+		val op_len = do get_wl_uint();
+		val op = op_len & 0x0000ffff;
+		val len = op_len >> 16 & 0x0000ffff;
+		with do event_buf_barrier(len - 8);
+		do event(obj_id, op);
+	}
+}
+
+extern def _open_socket(len: C::Int64, path: String) at global: C::Int64 = llvm """
+	%path = call ccc ptr @c_bytearray_data(%Pos ${path})
+	%fd = call ccc i64 @open_local_socket(i64 ${len}, ptr %path)
+	call void @erasePositive(%Pos ${path})
+	ret i64 %fd
+"""
+
+def open_socket(path: String): Int / fail = {
+	val fd = C::toInt(_open_socket(C::Int64(path.utf8ByteLength), path));
+
+	if (fd < 0)
+		do fail();
+
+	return fd;
+}
+
+def get_wayland_socket(): Int / fail = {
+	/**
+	 * 1. try $WAYLAND_SOCKET
+	 * 2. if $WAYLAND_DISPLAY is a absolute path try $WAYLAND_DISPLAY
+	 * 3. try $XDG_RUNTIME_DIR/$WAYLAND_DISPLAY
+	 * 4. try $XDG_RUNTIME_DIR/wayland-0
+	 * 5. fail
+	 */
+	with attempt {
+		if (getEnvironmentVariable("WAYLAND_SOCKET") is Some(fd_str))
+			return fd_str.toInt
+		else 
+			do fail();
+	};
+	var sckt_name = "/wayland-0";
+	with attempt {
+		if (getEnvironmentVariable("WAYLAND_DISPLAY") is Some(wl_dsply)) {
+			if (wl_dsply.startsWith("/")) {
+				sckt_name = wl_dsply;
+				return open_socket(wl_dsply);
+			} else {
+				sckt_name = "/" ++ wl_dsply;
+				do fail();
+			}
+		} else {
+			do fail();
+		}
+	};
+	if (getEnvironmentVariable("XDG_RUNTIME_DIR") is Some(xdg_rntm_dir)) {
+		return open_socket(xdg_rntm_dir ++ sckt_name);
+	} else {
+		do fail();
+	}
+}
+
+extern def flush_socket(fd: C::Int64, msg_len: C::Int64, msg: ByteArray, fds_len: C::Int64, fds: ByteArray) at global: C::Int64 = llvm """
+	%msg = call ccc ptr @c_bytearray_data(%Pos ${msg})
+	%fds = call ccc ptr @c_bytearray_data(%Pos ${fds})
+	%ret = call ccc i64 @request_flush(i64 ${fd}, i64 ${msg_len}, ptr %msg, i64 ${fds_len}, ptr %fds)
+	call void @erasePositive(%Pos ${msg})
+	call void @erasePositive(%Pos ${fds})
+	ret i64 %ret
+"""
+
+extern def num_received_fds() at global: C::Int64 = c"num_received_fds"
+
+extern def read_socket(fd: C::Int64,
+	msg: ByteArray,
+	off0: C::Int64, len0: C::Int64,
+	off1: C::Int64, len1: C::Int64,
+	fds: ByteArray,
+	fds_off0: C::Int64, fds_len0: C::Int64,
+	fds_off1: C::Int64, fds_len1: C::Int64
+	) at global: C::Int64 = llvm """
+
+	%msg_data = call ccc ptr @c_bytearray_data(%Pos ${msg})
+	%fds_data = call ccc ptr @c_bytearray_data(%Pos ${fds})
+
+	%base0 = getelementptr inbounds i8, ptr %msg_data, i64 ${off0}
+	%base1 = getelementptr inbounds i8, ptr %msg_data, i64 ${off1}
+
+	%fds_base0 = getelementptr inbounds i8, ptr %fds_data, i64 ${fds_off0}
+	%fds_base1 = getelementptr inbounds i8, ptr %fds_data, i64 ${fds_off1}
+
+	%ret = call ccc i64 @receive(i64 ${fd}, ptr %base0, i64 ${len0}, ptr %base1, i64 ${len1}, ptr %fds_base0, i64 ${fds_len0}, ptr %fds_base1, i64 ${fds_len1})
+	call void @erasePositive(%Pos ${msg})
+	call void @erasePositive(%Pos ${fds})
+	ret i64 %ret
+"""
+
+def appand_to_buf_and_fds(socket: Int, buf: ring_buffer, fds: ring_buffer)
+{ prog: => Unit / {ring_buffer_appand} }: Unit = {
+	try {
+		prog();
+	} with ring_buffer_appand { b =>
+		buf.write { (msg, v0, v1) =>
+			var len = 0;
+			fds.write { (fds, fds_v0, fds_v1) =>
+				len = read_socket(C::Int64(socket),
+					msg,
+					C::Int64(v0.off), C::Int64(v0.len),
+					C::Int64(v1.off), C::Int64(v1.len), 
+					fds,
+					C::Int64(fds_v0.off), C::Int64(fds_v0.len), 
+					C::Int64(fds_v1.off), C::Int64(fds_v1.len)).C::toInt;
+				num_received_fds().C::toInt * 4;
+			}
+			len;
+		}
+		resume(());
+	}
+}
+
+def get_from_buf_and_fds(buf: ring_buffer, fds: ring_buffer)
+{ prog: => Unit / wl_event }: Unit / ring_buffer_appand = {
+	try prog() with wl_event {
+		def get_wl_int() = {
+			resume((read32le(buf) << 32) >> 32);
+		}
+		def get_wl_uint() = {
+			buf.read32le.resume;
+		}
+		def get_wl_fixed() = {
+			resume(toDouble((read32le(buf) << 32) >> 32) / 256.0);
+		}
+		def get_wl_str() = {
+			// toString does not handle '\0' terminated string correctly.
+			val len = buf.read32le - 1;
+			val str = buf.read(len).toString;
+			buf.read(4 - len.mod(4));
+			str.resume;
+		}
+		def get_wl_arr() = {
+			val len = buf.read32le;
+			val arr = buf.read(len);
+
+			if (len.mod(4) > 0) {
+				buf.read(4 - len.mod(4));
+				();
+			}
+
+			arr.resume;
+		}
+		def get_wl_fd() = {
+			val fd = fds.read32le;
+			resume(fd);
+		}
+	}
+}
+
+def wl_socke_handler{this: Region} {prog: { wl_socket } => Unit  }: Unit = {
+	with crash("crashed");
+	with on[OutOfBounds].panic;
+	val socket = try get_wayland_socket() with fail { panic("couldn't get the wayland socket") }
+	// The size of a event is encoded in a 16bit value (that's at most 16 pages)...
+	var event_buffer in this = ring_buffer(0x0000ffff);
+	var event_buffer_fds in this = ring_buffer(28 * 4); // This is what libwayland uses...
+	try {
+		prog {s};
+	} with s: wl_socket {
+		def send(msg, fds) = {
+			flush_socket(C::Int64(socket),
+				C::Int64(msg.size), msg,
+				C::Int64(fds.size), fds);
+			resume(());
+		}
+		def receive() = resume { {prog} =>
+			with appand_to_buf_and_fds(socket, event_buffer, event_buffer_fds);
+			with get_from_buf_and_fds(event_buffer, event_buffer_fds);
+			prog();
+		}
+		def flush() = {
+		}
+		def event_buf_barrier(len) = resume{ {prog} =>
+			event_buffer.barrier(len);
+			prog();
+
+			if (event_buffer.check_barrier_empty.not)
+				panic("Error: the entire event was not consumed.");
+		}
+	}
+}
+
+type obj[A] {
+	FREE();
+	ZOMBIE();
+	OBJECT(listener: A);
+}
+
+def wl_display_connect() { prog: wl_display => Unit / wl_standard }: Unit = region this {
+	with def socket = wl_socke_handler{this};
+	var client_objects in this = resizableArray[obj[Int => Unit at {this, prog, global, io, socket}]]();
+	var server_objects in this = resizableArray[obj[Int => Unit at {this, prog, global, io, socket}]]();
+
+
+	def access_obj_id(id: Int) { special_handler: String => Unit }
+	{ normal_handler:
+		( ResizableArray[obj[Int => Unit at {this, prog, global, io, socket}]], String, Int)
+		=> Unit } = {
+		if (id == 0) {
+			// id 0 = invalid object
+			special_handler("null object");
+		} else if (id == 1) {
+			// id 1 = wl_display (handled specially)
+			special_handler("wl_display");
+		} else if (id < 0xff000000) {
+			// client object id's [2, 0xfeffffff]
+			normal_handler(client_objects, "client", id - 2);
+		} else if (id <= 0xffffffff) {
+			// server object id's [0xff000000, 0xffffffff]
+			normal_handler(server_objects, "server", id - 0xff000000);
+		} else {
+			special_handler(s"invalid object id ${id.show}");
+		}
+	}
+
+	def wl_display_event_handler(op: Int): Unit = socket.receive {
+		op match {
+		case 0 => // error
+			val object_id = do get_wl_uint();
+			val code = do get_wl_uint();
+			val message = do get_wl_str();
+			panic(s"Error ${code.show} on object ${object_id.show}: ${message}");
+		case 1 => // delete_id
+			val id = do get_wl_uint();
+			id.access_obj_id { name =>
+				panic(s"Error: server send delete_id to ${name}");
+			} { (arr, kind, idx) =>
+				with on[OutOfBounds].default {
+					panic(s"Error: server send delete_id to out of bounds ${kind} object ${id.show}");
+				}
+				arr.set(idx, FREE());
+			}
+		case _ => // invalid
+			invalid_op(1, op);
+		}
+	}
+
+	try {
+		prog(wl_display(1));
+	} with wayland_object_system {
+		def allocate_server_object(id) = {
+			if (id < 0xff000000)
+				panic(s"Error: server tried to allocate client object ${id.show}");
+
+			val idx = id - 0xff000000;
+
+			if (server_objects.size == idx) {
+				server_objects.add(FREE());
+				();
+			}
+
+			with on[OutOfBounds].default {
+				panic(s"Error: tried to allocate the out of bounds server id ${id.show}");
+			}
+
+			server_objects.get(idx) match {
+			case FREE() => () // all clear
+			case ZOMBIE() => 
+				panic(s"Error: tried to allocate the server zombie ${id.show}");
+			case OBJECT(_) => 
+				panic(s"Error: tried to allocate the allocated server object ${id.show}");
+			}
+
+			resume(true);
+			resume(false);
+		}
+		def prepare_listener(id) = {
+			id.access_obj_id { name =>
+				panic(s"Error: tried to set a listener to ${name}");
+			} { (arr, kind, idx) =>
+				if (arr.size <= idx)
+					panic(s"Error: tried to set a listener for out of bounds ${kind} object ${id.show}");
+			}
+
+			resume(true);
+			resume(false);
+		}
+		def create_client_object() = {
+			var id = 0;
+
+			client_objects.foreachIndex { (i, e) {l} =>
+				if (e is FREE()) {
+					id = i + 2;
+					l.continue;
+				}
+			}
+
+			if (id == 0)
+				id = client_objects.add(FREE()) + 2;
+
+			resume(id);
+		}
+		def event(id, op) = {
+			id.access_obj_id { name =>
+				if (id == 1)
+					wl_display_event_handler(op)
+				else
+					panic(s"Error: tried to call ${name}");
+			} { (arr, kind, idx) =>
+				with on[OutOfBounds].default {
+					panic(s"Error: tried to call out of bounds ${kind} object ${id.show}");
+				}
+				arr.get(idx) match {
+				case FREE() =>
+					panic(s"Error: tried to call free ${kind} object ${id.show}");
+				case ZOMBIE() =>
+					panic(s"Error: tried to call zombie ${kind} object ${id.show}");
+				case OBJECT(f) =>
+					f(op);
+				}
+			}
+			resume(());
+		}
+		def listener_epilogue() = ()
+		def wait_for_event(id) = {
+			with on[OutOfBounds].panic;
+			val listener = OBJECT(box resume)
+
+			if (id > 0xff000000) 
+				server_objects.set(id - 0xff000000, listener)
+			else
+				client_objects.set(id - 2, listener);
+		}
+		def destroy_object(id) = {
+			id.access_obj_id { name =>
+				panic(s"Error: tried to destroy ${name}");
+			} { (arr, kind, idx) =>
+				with on[OutOfBounds].default {
+					panic(s"Error: tried to destroy out of bounds ${kind} object ${id.show}");
+				}
+				arr.set(idx, ZOMBIE());
+			}
+
+			resume(());
+		}
+	} with wl_socket {
+		def send(msg: ByteArray, fds: ByteArray) = socket.send(msg, fds).resume
+		def receive() = resume{ {prog} => socket.receive{prog}}
+		def flush() = socket.flush().resume
+		def event_buf_barrier(len) = resume { {prog} =>
+			socket.event_buf_barrier(len){prog}
+		}
+	} with Exception[OutOfBounds] {
+		def raise(_, _) = panic("what now???")
+	}
+}

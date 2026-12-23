@@ -1,0 +1,208 @@
+module src/wayland/ring_buffer
+
+import bytearray
+import src/default_ops
+
+def ring_buffer_full(): Nothing = 
+	panic("Error: a ring buffer is full")
+
+def ring_buffer_hit_barrier(): Nothing = 
+	panic("Error: a ring buffer has hit a barrier")
+
+record ring_buffer_internal(buf: ByteArray, head: Int, tail: Int, full: Bool, barrier: Option[Int])
+type ring_buffer = Ref[ring_buffer_internal]
+
+effect ring_buffer_appand(buf: ring_buffer): Unit
+
+def try_decrease_barrier(b: ring_buffer_internal, amount: Int): ring_buffer_internal = {
+	if (b.barrier is Some(bar)) {
+		if (amount > bar)
+			ring_buffer_hit_barrier()
+		else
+			//b.barrier = Some(bar - amount);
+			return ring_buffer_internal(b.buf, b.head, b.tail, b.full, Some(bar - amount));
+	} else {
+		return b;
+	}
+}
+
+record iovec(off: Int, len: Int)
+
+def ring_buffer(size: Int): ring_buffer = ref(ring_buffer_internal(allocate(size), 0, 0, false, None()))
+
+def barrier(buf: ring_buffer, amount: Int) = {
+	var b = buf.get;
+	//b.barrier = Some(amount);
+	b = ring_buffer_internal(b.buf, b.head, b.tail, b.full, Some(amount));
+	buf := b;
+}
+
+def check_barrier_empty(buf: ring_buffer): Bool = {
+	var b = buf.get;
+
+	if (b.barrier is Some(bar)) {
+		//b.barrier = None();
+		b = ring_buffer_internal(b.buf, b.head, b.tail, b.full, None());
+		buf := b;
+		return bar == 0;
+	} else {
+		return true;
+	}
+}
+
+def read(buf: ring_buffer, size: Int): ByteArray / ring_buffer_appand = {
+	var b = buf.get;
+	
+	if (b.barrier is Some(bar) and size > bar)
+		ring_buffer_hit_barrier();
+
+	while (b.full.not && b.head == b.tail) {
+		do ring_buffer_appand(buf);
+		b = buf.get;
+	}
+
+	var ret = allocate(size);
+	var ret_off = 0;
+	var s = size;
+
+	if (b.head > b.tail && b.head + s > b.buf.size) {
+		// We need to loop around.
+		val copyable = b.buf.size - b.head;
+		b = b.try_decrease_barrier(copyable);
+		b.buf.copy(b.head, ret, ret_off, copyable);
+		ret_off += copyable;
+		s -= copyable;
+		//b.head = 0;
+		b = ring_buffer_internal(b.buf, 0, b.tail, b.full, b.barrier);
+	} 
+
+	if (b.head <= b.tail) {
+		while (b.head + s > b.tail) {
+			// We need more data in the ring buffer.
+			val copyable = b.tail - b.head;
+			b = b.try_decrease_barrier(copyable);
+			b.buf.copy(b.head, ret, ret_off, copyable);
+			ret_off += copyable;
+			s -= copyable;
+			//b.head = 0;
+			//b.tail = 0;
+			b = ring_buffer_internal(b.buf, 0, 0, b.full, b.barrier);
+			buf := b;
+			do ring_buffer_appand(buf);
+			b = buf.get;
+		}
+	}
+
+	// Everything is perfect and we can copy the last bytes.
+	b = b.try_decrease_barrier(s);
+	b.buf.copy(b.head, ret, ret_off, s);
+	//b.head += s;
+	//b.head %= b.buf.size;
+	b = ring_buffer_internal(b.buf, (b.head + s).mod(b.buf.size), b.tail, b.full, b.barrier);
+
+	if (b.head == b.tail) {
+		//b.full = false;
+		//b.head = 0;
+		//b.tail = 0;
+		b = ring_buffer_internal(b.buf, 0, 0, false, b.barrier);
+	}
+
+	buf := b;
+	return ret;
+}
+
+def write(buf: ring_buffer) { writer: (ByteArray, iovec, iovec) => Int }: Unit = {
+	var b = buf.get;
+
+	var len = 0;
+
+	if (b.full && b.head == b.tail) {
+		writer(b.buf, iovec(0, 0), iovec(0, 0));
+		();
+	} else if (b.head == 0) {
+		val v = iovec(b.tail, b.buf.size - b.tail);
+		len = writer(b.buf, v, iovec(0, 0));
+		//b.tail += len;
+		b = ring_buffer_internal(b.buf, b.head, b.tail + len, b.full, b.barrier)
+	} else if (b.head > b.tail) {
+		val v = iovec(b.tail, b.head - b.buf.size);
+		len = writer(b.buf, v, iovec(0, 0));
+		//b.tail += len;
+		b = ring_buffer_internal(b.buf, b.head, b.tail + len, b.full, b.barrier)
+	} else {
+		val v0 = iovec(b.tail, b.buf.size - b.tail);
+		val v1 = iovec(0, b.head);
+		len = writer(b.buf, v0, v1);
+
+		if (len > v0.len)
+			//b.tail = len - v0.len
+			b = ring_buffer_internal(b.buf, b.head, len - v0.len, b.full, b.barrier)
+		else 
+			//b.tail += len;
+			b = ring_buffer_internal(b.buf, b.head, b.tail + len, b.full, b.barrier);
+	}
+
+	if (b.head == b.tail && len > 0)
+		//b.full = true;
+		b = ring_buffer_internal(b.buf, b.head, b.tail, true, b.barrier);
+
+	buf := b;
+}
+
+def read(buf: ring_buffer): Byte / ring_buffer_appand = {
+	var b = buf.get;
+
+	while (b.full.not && b.head == b.tail) {
+		do ring_buffer_appand(buf);
+		b = buf.get;
+	}
+
+	b = b.try_decrease_barrier(1);
+	val ret = b.buf.get(b.head);
+	//b.head += 1;
+	//b.head %= b.buf.size;
+	b = ring_buffer_internal(b.buf, (b.head + 1).mod(b.buf.size), b.tail, b.full, b.barrier);
+
+	if (b.head == b.tail) {
+		//b.full = false;
+		//b.head = 0;
+		//b.tail = 0;
+		b = ring_buffer_internal(b.buf, 0, 0, false, b.barrier);
+	}
+
+	buf := b;
+	return ret;
+}
+
+def write(buf: ring_buffer, x: Byte): Unit = {
+	var b = buf.get;
+
+	if (b.full && b.head == b.tail)
+		ring_buffer_full();
+
+	b.buf.set(b.tail, x);
+	//b.tail += 1;
+	//b.tail %= b.buf.size;
+	b = ring_buffer_internal(b.buf, b.head, (b.tail + 1).mod(b.buf.size), b.full, b.barrier);
+
+	if (b.head == b.tail)
+		//b.full = true;
+		b = ring_buffer_internal(b.buf, b.head, b.tail, true, b.barrier);
+
+	buf := b;
+}
+
+def read32le(buf: ring_buffer): Int / ring_buffer_appand = {
+	val byte0 = buf.read.toInt;
+	val byte1 = buf.read.toInt << 8;
+	val byte2 = buf.read.toInt << 16;
+	val byte3 = buf.read.toInt << 24;
+	return byte0 | byte1 | byte2 | byte3;
+}
+
+def write32le(buf: ring_buffer, x: Int): Unit = {
+	buf.write(toByte(x >> 0 & 0x000000ff));
+	buf.write(toByte(x >> 8 & 0x000000ff));
+	buf.write(toByte(x >> 16 & 0x000000ff));
+	buf.write(toByte(x >> 24 & 0x000000ff));
+}
